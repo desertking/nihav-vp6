@@ -243,19 +243,65 @@ macro_rules! idct_step {
     }
 }
 
-pub fn vp_idct(coeffs: &mut [i16; 64]) {
-    let mut tmp = [0i32; 64];
-    for (src, dst) in coeffs.chunks(8).zip(tmp.chunks_mut(8)) {
-        idct_step!(src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
-                   dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7], 0, 0, i32);
+#[inline(always)]
+fn idct_lanes(s: &[[i32; 8]; 8], bias: i32, shift: u32, wrap16: bool) -> [[i32; 8]; 8] {
+    let mut d = [[0i32; 8]; 8];
+    for j in 0..8 {
+        let (s0, s1, s2, s3, s4, s5, s6, s7) = (s[0][j], s[1][j], s[2][j], s[3][j], s[4][j], s[5][j], s[6][j], s[7][j]);
+        let (sum04, dif04) = if wrap16 {
+            (i32::from((s0 + s4) as i16), i32::from((s0 - s4) as i16))
+        } else {
+            (s0 + s4, s0 - s4)
+        };
+        let t_a  = mul16(C1S7, s1) + mul16(C7S1, s7);
+        let t_b  = mul16(C7S1, s1) - mul16(C1S7, s7);
+        let t_c  = mul16(C3S5, s3) + mul16(C5S3, s5);
+        let t_d  = mul16(C3S5, s5) - mul16(C5S3, s3);
+        let t_a1 = mul16(C4S4, t_a - t_c);
+        let t_b1 = mul16(C4S4, t_b - t_d);
+        let t_c  = t_a + t_c;
+        let t_d  = t_b + t_d;
+        let t_e  = mul16(C4S4, sum04) + bias;
+        let t_f  = mul16(C4S4, dif04) + bias;
+        let t_g  = mul16(C2S6, s2) + mul16(C6S2, s6);
+        let t_h  = mul16(C6S2, s2) - mul16(C2S6, s6);
+        let t_e1 = t_e  - t_g;
+        let t_g  = t_e  + t_g;
+        let t_a  = t_f  + t_a1;
+        let t_f  = t_f  - t_a1;
+        let t_b  = t_b1 - t_h;
+        let t_h  = t_b1 + t_h;
+        d[0][j] = (t_g  + t_c) >> shift;
+        d[7][j] = (t_g  - t_c) >> shift;
+        d[1][j] = (t_a  + t_h) >> shift;
+        d[2][j] = (t_a  - t_h) >> shift;
+        d[3][j] = (t_e1 + t_d) >> shift;
+        d[4][j] = (t_e1 - t_d) >> shift;
+        d[5][j] = (t_f  + t_b) >> shift;
+        d[6][j] = (t_f  - t_b) >> shift;
     }
-    let src = &tmp;
-    let dst = coeffs;
-    for i in 0..8 {
-        idct_step!(src[0 * 8 + i], src[1 * 8 + i], src[2 * 8 + i], src[3 * 8 + i],
-                   src[4 * 8 + i], src[5 * 8 + i], src[6 * 8 + i], src[7 * 8 + i],
-                   dst[0 * 8 + i], dst[1 * 8 + i], dst[2 * 8 + i], dst[3 * 8 + i],
-                   dst[4 * 8 + i], dst[5 * 8 + i], dst[6 * 8 + i], dst[7 * 8 + i], 8, 4, i16);
+    d
+}
+
+pub fn vp_idct(coeffs: &mut [i16; 64]) {
+    let mut a = [[0i32; 8]; 8];
+    for r in 0..8 {
+        for k in 0..8 {
+            a[k][r] = i32::from(coeffs[r * 8 + k]);
+        }
+    }
+    let p = idct_lanes(&a, 0, 0, true);
+    let mut b = [[0i32; 8]; 8];
+    for k in 0..8 {
+        for i in 0..8 {
+            b[k][i] = p[i][k];
+        }
+    }
+    let d = idct_lanes(&b, 8, 4, false);
+    for k in 0..8 {
+        for i in 0..8 {
+            coeffs[k * 8 + i] = d[k][i] as i16;
+        }
     }
 }
 
@@ -272,15 +318,37 @@ pub fn unquant(coeffs: &mut [i16; 64], qmat: &[i16; 64]) {
     }
 }
 
+#[inline(always)]
+fn block_rows<'b>(frm: &'b mut NASimpleVideoFrame<'_, u8>, plane: usize, bx: usize, by: usize) -> (&'b mut [u8], usize) {
+    let stride = frm.stride[plane];
+    let off = frm.offset[plane] + bx * 8 + by * 8 * frm.stride[plane];
+    (&mut frm.data[off..][..stride * 7 + 8], stride)
+}
+
+#[inline(always)]
+fn put_rows(coeffs: &[i16; 64], dst: &mut [u8], stride: usize) {
+    for (y, row) in coeffs.chunks_exact(8).enumerate() {
+        let d = &mut dst[y * stride..][..8];
+        for x in 0..8 {
+            d[x] = (row[x] + 128).clamp(0, 255) as u8;
+        }
+    }
+}
+
+#[inline(always)]
+fn add_rows(coeffs: &[i16; 64], dst: &mut [u8], stride: usize) {
+    for (y, row) in coeffs.chunks_exact(8).enumerate() {
+        let d = &mut dst[y * stride..][..8];
+        for x in 0..8 {
+            d[x] = (row[x] + i16::from(d[x])).clamp(0, 255) as u8;
+        }
+    }
+}
+
 pub fn vp_put_block(coeffs: &mut [i16; 64], bx: usize, by: usize, plane: usize, frm: &mut NASimpleVideoFrame<u8>) {
     vp_idct(coeffs);
-    let mut off = frm.offset[plane] + bx * 8 + by * 8 * frm.stride[plane];
-    for y in 0..8 {
-        for x in 0..8 {
-            frm.data[off + x] = (coeffs[x + y * 8] + 128).min(255).max(0) as u8;
-        }
-        off += frm.stride[plane];
-    }
+    let (dst, stride) = block_rows(frm, plane, bx, by);
+    put_rows(coeffs, dst, stride);
 }
 
 pub fn vp_put_block_ilace(coeffs: &mut [i16; 64], bx: usize, by: usize, plane: usize, frm: &mut NASimpleVideoFrame<u8>) {
@@ -297,24 +365,16 @@ pub fn vp_put_block_ilace(coeffs: &mut [i16; 64], bx: usize, by: usize, plane: u
 pub fn vp_put_block_dc(coeffs: &mut [i16; 64], bx: usize, by: usize, plane: usize, frm: &mut NASimpleVideoFrame<u8>) {
     vp_idct_dc(coeffs);
     let dc = (coeffs[0] + 128).min(255).max(0) as u8;
-    let mut off = frm.offset[plane] + bx * 8 + by * 8 * frm.stride[plane];
-    for _ in 0..8 {
-        for x in 0..8 {
-            frm.data[off + x] = dc;
-        }
-        off += frm.stride[plane];
+    let (dst, stride) = block_rows(frm, plane, bx, by);
+    for y in 0..8 {
+        dst[y * stride..][..8].fill(dc);
     }
 }
 
 pub fn vp_add_block(coeffs: &mut [i16; 64], bx: usize, by: usize, plane: usize, frm: &mut NASimpleVideoFrame<u8>) {
     vp_idct(coeffs);
-    let mut off = frm.offset[plane] + bx * 8 + by * 8 * frm.stride[plane];
-    for y in 0..8 {
-        for x in 0..8 {
-            frm.data[off + x] = (coeffs[x + y * 8] + i16::from(frm.data[off + x])).min(255).max(0) as u8;
-        }
-        off += frm.stride[plane];
-    }
+    let (dst, stride) = block_rows(frm, plane, bx, by);
+    add_rows(coeffs, dst, stride);
 }
 
 pub fn vp_add_block_ilace(coeffs: &mut [i16; 64], bx: usize, by: usize, plane: usize, frm: &mut NASimpleVideoFrame<u8>) {
@@ -331,12 +391,15 @@ pub fn vp_add_block_ilace(coeffs: &mut [i16; 64], bx: usize, by: usize, plane: u
 pub fn vp_add_block_dc(coeffs: &mut [i16; 64], bx: usize, by: usize, plane: usize, frm: &mut NASimpleVideoFrame<u8>) {
     vp_idct_dc(coeffs);
     let dc = coeffs[0];
-    let mut off = frm.offset[plane] + bx * 8 + by * 8 * frm.stride[plane];
-    for _ in 0..8 {
+    if dc == 0 {
+        return;
+    }
+    let (dst, stride) = block_rows(frm, plane, bx, by);
+    for y in 0..8 {
+        let d = &mut dst[y * stride..][..8];
         for x in 0..8 {
-            frm.data[off + x] = (dc + i16::from(frm.data[off + x])).min(255).max(0) as u8;
+            d[x] = (dc + i16::from(d[x])).clamp(0, 255) as u8;
         }
-        off += frm.stride[plane];
     }
 }
 
