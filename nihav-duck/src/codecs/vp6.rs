@@ -309,6 +309,21 @@ impl VP56Parser for VP6BR {
             } else {
                 (mv.x >> 3, mv.y >> 3, mv.x & 7, mv.y & 7, mv.x / 8, mv.y / 8)
             };
+        if mx == 0 && my == 0 && (self.loop_mode == 0 || ((msx & 7) == 0 && (msy & 7) == 0)) {
+            let (w, h) = src.get_dimensions(plane);
+            let bx = (x as isize) + (sx as isize);
+            let by = (y as isize) + (sy as isize);
+            if bx >= 0 && by >= 0 && bx + 8 <= (w as isize) && by + 8 <= (h as isize) {
+                let sstride = src.get_stride(plane);
+                let sbuf = &src.get_data()[src.get_offset(plane) + (bx as usize) + (by as usize) * sstride..];
+                let dstride = dst.stride[plane];
+                let dbuf = &mut dst.data[dst.offset[plane] + x + y * dstride..];
+                for (dline, sline) in dbuf.chunks_mut(dstride).zip(sbuf.chunks(sstride)).take(8) {
+                    dline[..8].copy_from_slice(&sline[..8]);
+                }
+                return;
+            }
+        }
         let tmp_blk = mc_buf.get_data_mut().unwrap();
         get_block(tmp_blk, 16, src, plane, x, y, sx, sy);
         if self.loop_mode != 0 {
@@ -513,82 +528,93 @@ fn calc_variance(src: &[u8], stride: usize) -> u16 {
     ((ssum * 16 - sum * sum) >> 8) as u16
 }
 
-macro_rules! mc_filter {
-    (bilinear; $a: expr, $b: expr, $c: expr) => {
-        ((u16::from($a) * (8 - $c) + u16::from($b) * $c + 4) >> 3) as u8
-    };
-    (bicubic; $src: expr, $off: expr, $step: expr, $coeffs: expr) => {
-        ((i32::from($src[$off - $step]    ) * i32::from($coeffs[0]) +
-          i32::from($src[$off]            ) * i32::from($coeffs[1]) +
-          i32::from($src[$off + $step]    ) * i32::from($coeffs[2]) +
-          i32::from($src[$off + $step * 2]) * i32::from($coeffs[3]) + 64) >> 7).min(255).max(0) as u8
-    }
+#[inline(always)]
+fn bilinear_tap(a: u8, b: u8, c: u16) -> u8 {
+    ((u16::from(a) * (8 - c) + u16::from(b) * c + 4) >> 3) as u8
 }
 
-//#[allow(snake_case)]
-fn mc_bilinear(dst: &mut [u8], dstride: usize, src: &[u8], mut soff: usize, sstride: usize, mx: u16, my: u16) {
+#[inline(always)]
+fn bicubic_tap(a: u8, b: u8, c: u8, d: u8, k: &[i16; 4]) -> u8 {
+    ((i32::from(a) * i32::from(k[0]) +
+      i32::from(b) * i32::from(k[1]) +
+      i32::from(c) * i32::from(k[2]) +
+      i32::from(d) * i32::from(k[3]) + 64) >> 7).clamp(0, 255) as u8
+}
+
+fn mc_bilinear(dst: &mut [u8], dstride: usize, src: &[u8], soff: usize, sstride: usize, mx: u16, my: u16) {
     if my == 0 {
-        for dline in dst.chunks_mut(dstride).take(8) {
+        for (y, dline) in dst.chunks_mut(dstride).take(8).enumerate() {
+            let s = &src[soff + y * sstride..][..9];
+            let d = &mut dline[..8];
             for i in 0..8 {
-                dline[i] = mc_filter!(bilinear; src[soff + i], src[soff + i + 1], mx);
+                d[i] = bilinear_tap(s[i], s[i + 1], mx);
             }
-            soff += sstride;
         }
     } else if mx == 0 {
-        for dline in dst.chunks_mut(dstride).take(8) {
+        for (y, dline) in dst.chunks_mut(dstride).take(8).enumerate() {
+            let s0 = &src[soff + y * sstride..][..8];
+            let s1 = &src[soff + (y + 1) * sstride..][..8];
+            let d = &mut dline[..8];
             for i in 0..8 {
-                dline[i] = mc_filter!(bilinear; src[soff + i], src[soff + i + sstride], my);
+                d[i] = bilinear_tap(s0[i], s1[i], my);
             }
-            soff += sstride;
         }
     } else {
         let mut tmp = [0u8; 8];
+        let s = &src[soff..][..9];
         for i in 0..8 {
-            tmp[i] = mc_filter!(bilinear; src[soff + i], src[soff + i + 1], mx);
+            tmp[i] = bilinear_tap(s[i], s[i + 1], mx);
         }
-        soff += sstride;
-        for dline in dst.chunks_mut(dstride).take(8) {
+        for (y, dline) in dst.chunks_mut(dstride).take(8).enumerate() {
+            let s = &src[soff + (y + 1) * sstride..][..9];
+            let d = &mut dline[..8];
             for i in 0..8 {
-                let cur = mc_filter!(bilinear; src[soff + i], src[soff + i + 1], mx);
-                dline[i] = mc_filter!(bilinear; tmp[i], cur, my);
+                let cur = bilinear_tap(s[i], s[i + 1], mx);
+                d[i] = bilinear_tap(tmp[i], cur, my);
                 tmp[i] = cur;
             }
-            soff += sstride;
         }
+    }
+}
+
+#[inline(always)]
+fn bicubic_row_h(d: &mut [u8], s: &[u8], k: &[i16; 4]) {
+    let d = &mut d[..8];
+    let s = &s[..11];
+    for i in 0..8 {
+        d[i] = bicubic_tap(s[i], s[i + 1], s[i + 2], s[i + 3], k);
+    }
+}
+
+#[inline(always)]
+fn bicubic_row_v(d: &mut [u8], s0: &[u8], s1: &[u8], s2: &[u8], s3: &[u8], k: &[i16; 4]) {
+    let d = &mut d[..8];
+    let (s0, s1, s2, s3) = (&s0[..8], &s1[..8], &s2[..8], &s3[..8]);
+    for i in 0..8 {
+        d[i] = bicubic_tap(s0[i], s1[i], s2[i], s3[i], k);
     }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
-fn mc_bicubic(dst: &mut [u8], dstride: usize, src: &[u8], mut soff: usize, sstride: usize, coeffs_w: &[i16; 4], coeffs_h: &[i16; 4]) {
+fn mc_bicubic(dst: &mut [u8], dstride: usize, src: &[u8], soff: usize, sstride: usize, coeffs_w: &[i16; 4], coeffs_h: &[i16; 4]) {
     if coeffs_h[1] == 128 {
-        for dline in dst.chunks_mut(dstride).take(8) {
-            for i in 0..8 {
-                dline[i] = mc_filter!(bicubic; src, soff + i, 1, coeffs_w);
-            }
-            soff += sstride;
+        for (y, dline) in dst.chunks_mut(dstride).take(8).enumerate() {
+            bicubic_row_h(dline, &src[soff + y * sstride - 1..], coeffs_w);
         }
-    } else if coeffs_w[1] == 128 { // horizontal-only interpolation
-        for dline in dst.chunks_mut(dstride).take(8) {
-            for i in 0..8 {
-                dline[i] = mc_filter!(bicubic; src, soff + i, sstride, coeffs_h);
-            }
-            soff += sstride;
+    } else if coeffs_w[1] == 128 {
+        for (y, dline) in dst.chunks_mut(dstride).take(8).enumerate() {
+            let o = soff + y * sstride;
+            bicubic_row_v(dline, &src[o - sstride..], &src[o..], &src[o + sstride..], &src[o + sstride * 2..], coeffs_h);
         }
     } else {
         let mut buf = [0u8; 16 * 11];
-        soff -= sstride;
-        for dline in buf.chunks_mut(16) {
-            for i in 0..8 {
-                dline[i] = mc_filter!(bicubic; src, soff + i, 1, coeffs_w);
-            }
-            soff += sstride;
+        let soff = soff - sstride;
+        for (y, dline) in buf.chunks_mut(16).enumerate() {
+            bicubic_row_h(dline, &src[soff + y * sstride - 1..], coeffs_w);
         }
-        let mut soff = 16;
-        for dline in dst.chunks_mut(dstride).take(8) {
-            for i in 0..8 {
-                dline[i] = mc_filter!(bicubic; buf, soff + i, 16, coeffs_h);
-            }
-            soff += 16;
+        for (y, dline) in dst.chunks_mut(dstride).take(8).enumerate() {
+            let o = 16 + y * 16;
+            bicubic_row_v(dline, &buf[o - 16..], &buf[o..], &buf[o + 16..], &buf[o + 32..], coeffs_h);
         }
     }
 }
